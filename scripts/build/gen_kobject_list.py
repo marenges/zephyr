@@ -570,6 +570,303 @@ def device_get_api_addr(elf, addr):
     return addr_deref(elf, addr + offset)
 
 
+# --- fast scan of .debug_info ---
+#
+# pyelftools decodes every attribute of every DIE, which takes most of the run
+# time on large images, yet only a few kinds of DIE are looked at. The scanner
+# below walks the raw section using the abbreviation tables and skips whole
+# DIEs by size. Only the offsets of the interesting DIEs are returned, and
+# the caller has pyelftools decode just those.
+
+_FORM_SIZE_FIXED = {
+    "DW_FORM_data1": 1,
+    "DW_FORM_data2": 2,
+    "DW_FORM_data4": 4,
+    "DW_FORM_data8": 8,
+    "DW_FORM_data16": 16,
+    "DW_FORM_flag": 1,
+    "DW_FORM_flag_present": 0,
+    "DW_FORM_implicit_const": 0,
+    "DW_FORM_ref1": 1,
+    "DW_FORM_ref2": 2,
+    "DW_FORM_ref4": 4,
+    "DW_FORM_ref8": 8,
+    "DW_FORM_ref_sig8": 8,
+    "DW_FORM_ref_sup4": 4,
+    "DW_FORM_ref_sup8": 8,
+    "DW_FORM_strx1": 1,
+    "DW_FORM_strx2": 2,
+    "DW_FORM_strx3": 3,
+    "DW_FORM_strx4": 4,
+    "DW_FORM_addrx1": 1,
+    "DW_FORM_addrx2": 2,
+    "DW_FORM_addrx3": 3,
+    "DW_FORM_addrx4": 4,
+}
+
+# Forms whose size is the size of a section offset (4 or 8 bytes)
+_FORM_SIZE_OFFSET = (
+    "DW_FORM_sec_offset",
+    "DW_FORM_strp",
+    "DW_FORM_line_strp",
+    "DW_FORM_strp_sup",
+    "DW_FORM_GNU_strp_alt",
+    "DW_FORM_GNU_ref_alt",
+)
+
+# Forms of variable size, and the way the scanner skips them
+_SKIP_LEB128 = -1
+_SKIP_STRING = -2
+_SKIP_BLOCK1 = -3
+_SKIP_BLOCK2 = -4
+_SKIP_BLOCK4 = -5
+_SKIP_BLOCK_LEB128 = -6
+# Not a form: read the DW_AT_type of a variable at this point
+_READ_TYPE = -7
+
+_FORM_SIZE_VARIABLE = {
+    "DW_FORM_sdata": _SKIP_LEB128,
+    "DW_FORM_udata": _SKIP_LEB128,
+    "DW_FORM_ref_udata": _SKIP_LEB128,
+    "DW_FORM_strx": _SKIP_LEB128,
+    "DW_FORM_addrx": _SKIP_LEB128,
+    "DW_FORM_loclistx": _SKIP_LEB128,
+    "DW_FORM_rnglistx": _SKIP_LEB128,
+    "DW_FORM_GNU_addr_index": _SKIP_LEB128,
+    "DW_FORM_GNU_str_index": _SKIP_LEB128,
+    "DW_FORM_string": _SKIP_STRING,
+    "DW_FORM_block1": _SKIP_BLOCK1,
+    "DW_FORM_block2": _SKIP_BLOCK2,
+    "DW_FORM_block4": _SKIP_BLOCK4,
+    "DW_FORM_block": _SKIP_BLOCK_LEB128,
+    "DW_FORM_exprloc": _SKIP_BLOCK_LEB128,
+}
+
+# Forms of a reference relative to the start of the unit, and their format
+_FORM_REF_FORMAT = {
+    "DW_FORM_ref1": "B",
+    "DW_FORM_ref2": "H",
+    "DW_FORM_ref4": "I",
+    "DW_FORM_ref8": "Q",
+}
+
+_SCAN_TYPE_TAGS = (
+    "DW_TAG_structure_type",
+    "DW_TAG_const_type",
+    "DW_TAG_array_type",
+    "DW_TAG_typedef",
+)
+
+_SCAN_SKIP = 0
+_SCAN_TYPE = 1
+_SCAN_VARIABLE = 2
+
+
+class _ScanUnsupported(Exception):
+    pass
+
+
+def _scan_compile_abbrev(cu, abbrev):
+    """Describe how to walk over a DIE using the given abbreviation.
+
+    Returns a tuple of:
+      what to do with the DIE (_SCAN_*),
+      the size of the DIE after the abbreviation code if it is fixed, else None,
+      the list of steps to skip the DIE otherwise,
+      for a variable, a Struct to read its DW_AT_type with, and the offset of the
+      attribute from the end of the abbreviation code if the size of the DIE up to
+      there is fixed, else None (the steps then include _READ_TYPE); None, None if
+      the type cannot be read directly
+    """
+    addr_size = cu.header["address_size"]
+    offset_size = 4 if cu.structs.dwarf_format == 32 else 8
+    endian = "<" if cu.structs.little_endian else ">"
+
+    tag = abbrev["tag"]
+    if tag in _SCAN_TYPE_TAGS:
+        what = _SCAN_TYPE
+    elif tag == "DW_TAG_variable":
+        what = _SCAN_VARIABLE
+    else:
+        what = _SCAN_SKIP
+
+    names = {spec.name for spec in abbrev["attr_spec"]}
+    if (
+        what == _SCAN_VARIABLE
+        and "DW_AT_specification" not in names
+        and ("DW_AT_type" not in names or "DW_AT_name" not in names)
+    ):
+        # find_kobjects() only gets the name or type of such a variable from a
+        # DW_AT_specification, so it never matches.
+        what = _SCAN_SKIP
+
+    steps = []
+    fixed = 0
+    all_fixed = True
+    type_pos = None
+    type_struct = None
+
+    for spec in abbrev["attr_spec"]:
+        form = spec.form
+        size = _FORM_SIZE_FIXED.get(form)
+        if size is None:
+            if form == "DW_FORM_addr":
+                size = addr_size
+            elif form in _FORM_SIZE_OFFSET:
+                size = offset_size
+            elif form == "DW_FORM_ref_addr":
+                size = offset_size if cu.header["version"] >= 3 else addr_size
+            elif form in _FORM_SIZE_VARIABLE:
+                if fixed > 0 and all_fixed:
+                    steps.append(fixed)
+                    fixed = 0
+                all_fixed = False
+                steps.append(_FORM_SIZE_VARIABLE[form])
+                continue
+            else:
+                # e.g. DW_FORM_indirect
+                raise _ScanUnsupported(form)
+
+        if what == _SCAN_VARIABLE and spec.name == "DW_AT_type" and form in _FORM_REF_FORMAT:
+            type_struct = struct.Struct(endian + _FORM_REF_FORMAT[form])
+            if all_fixed:
+                type_pos = fixed
+            else:
+                steps.append(_READ_TYPE)
+
+        if all_fixed:
+            fixed += size
+        else:
+            # Merge into the previous run of fixed-size attributes
+            if steps and steps[-1] >= 0:
+                steps[-1] += size
+            else:
+                steps.append(size)
+
+    if all_fixed:
+        return what, fixed, None, type_pos, type_struct
+
+    return what, None, steps, type_pos, type_struct
+
+
+def scan_cu(cu, data):
+    """Find the DIEs of a compile unit that find_kobjects() analyzes.
+
+    Returns a tuple of the offsets of the type DIEs and a list of
+    (offset, type offset) for the variable DIEs, both in DIE order. Variables
+    that cannot match are left out. The type offset is None where it is not
+    known without decoding the DIE. Returns None
+    if the unit cannot be scanned, in which case pyelftools has to be used.
+    """
+    try:
+        return _scan_cu(cu, data)
+    except (_ScanUnsupported, KeyError, IndexError, ValueError, struct.error):
+        return None
+
+
+def _scan_cu(cu, data):
+    endian = "<" if cu.structs.little_endian else ">"
+    unpack_u16 = struct.Struct(endian + "H").unpack_from
+    unpack_u32 = struct.Struct(endian + "I").unpack_from
+    abbrev_table = cu.get_abbrev_table()
+    cu_offset = cu.cu_offset
+    end = cu_offset + cu.size
+
+    compiled = {}
+    types = []
+    variables = []
+
+    pos = cu.cu_die_offset
+    while pos < end:
+        start = pos
+        code = data[pos]
+        pos += 1
+        if code >= 0x80:
+            code &= 0x7F
+            shift = 7
+            while True:
+                byte = data[pos]
+                pos += 1
+                code |= (byte & 0x7F) << shift
+                if byte < 0x80:
+                    break
+                shift += 7
+
+        if code == 0:
+            # Null entry, ends a list of children
+            continue
+
+        entry = compiled.get(code)
+        if entry is None:
+            entry = _scan_compile_abbrev(cu, abbrev_table.get_abbrev(code))
+            compiled[code] = entry
+        what, fixed, steps, type_pos, type_struct = entry
+
+        if what == _SCAN_TYPE:
+            types.append(start)
+        elif what == _SCAN_VARIABLE:
+            if type_pos is not None:
+                type_offset = type_struct.unpack_from(data, pos + type_pos)[0] + cu_offset
+                variables.append((start, type_offset))
+            elif type_struct is None:
+                variables.append((start, None))
+
+        if fixed is not None:
+            pos += fixed
+            continue
+
+        for step in steps:
+            if step >= 0:
+                pos += step
+            elif step == _SKIP_LEB128:
+                while data[pos] & 0x80:
+                    pos += 1
+                pos += 1
+            elif step == _SKIP_STRING:
+                pos = data.index(0, pos) + 1
+            elif step == _READ_TYPE:
+                type_offset = type_struct.unpack_from(data, pos)[0] + cu_offset
+            elif step == _SKIP_BLOCK1:
+                pos += 1 + data[pos]
+            elif step == _SKIP_BLOCK2:
+                pos += 2 + unpack_u16(data, pos)[0]
+            elif step == _SKIP_BLOCK4:
+                pos += 4 + unpack_u32(data, pos)[0]
+            else:
+                length = 0
+                shift = 0
+                while True:
+                    byte = data[pos]
+                    pos += 1
+                    length |= (byte & 0x7F) << shift
+                    if byte < 0x80:
+                        break
+                    shift += 7
+                pos += length
+
+        if what == _SCAN_VARIABLE and type_pos is None and type_struct is not None:
+            variables.append((start, type_offset))
+
+    if pos != end:
+        raise ValueError("DIEs do not fill the unit")
+
+    return types, variables
+
+
+def analyze_type_die(die):
+    # Unions are disregarded, kernel objects should never be union
+    # members since the memory is not dedicated to that object and
+    # could be something else
+    if die.tag == "DW_TAG_structure_type":
+        analyze_die_struct(die)
+    elif die.tag == "DW_TAG_const_type":
+        analyze_die_const(die)
+    elif die.tag == "DW_TAG_array_type":
+        analyze_die_array(die)
+    elif die.tag == "DW_TAG_typedef":
+        analyze_typedef(die)
+
+
 def find_kobjects(elf, syms):
     global thread_counter
     global sys_mutex_counter
@@ -591,24 +888,28 @@ def find_kobjects(elf, syms):
 
     di = elf.get_dwarf_info()
 
+    # Variables as (compile unit, DIE offset, type offset or None if unknown)
     variables = []
+
+    debug_info = di.debug_info_sec.stream
+    debug_info.seek(0)
+    debug_info_data = debug_info.read()
 
     # Step 1: collect all type information.
     for CU in di.iter_CUs():
-        for die in CU.iter_DIEs():
-            # Unions are disregarded, kernel objects should never be union
-            # members since the memory is not dedicated to that object and
-            # could be something else
-            if die.tag == "DW_TAG_structure_type":
-                analyze_die_struct(die)
-            elif die.tag == "DW_TAG_const_type":
-                analyze_die_const(die)
-            elif die.tag == "DW_TAG_array_type":
-                analyze_die_array(die)
-            elif die.tag == "DW_TAG_typedef":
-                analyze_typedef(die)
-            elif die.tag == "DW_TAG_variable":
-                variables.append(die)
+        scanned = scan_cu(CU, debug_info_data)
+        if scanned is None:
+            for die in CU.iter_DIEs():
+                if die.tag == "DW_TAG_variable":
+                    variables.append((CU, die.offset, None))
+                else:
+                    analyze_type_die(die)
+            continue
+
+        type_offsets, cu_variables = scanned
+        for offset in type_offsets:
+            analyze_type_die(CU.get_DIE_from_refaddr(offset))
+        variables.extend((CU, offset, type_offset) for offset, type_offset in cu_variables)
 
     # Step 2: filter type_env to only contain kernel objects, or structs
     # and arrays of kernel objects
@@ -624,7 +925,12 @@ def find_kobjects(elf, syms):
     # all variables
     all_objs = {}
 
-    for die in variables:
+    for CU, die_offset, scanned_type_offset in variables:
+        if scanned_type_offset is not None and scanned_type_offset not in type_env:
+            continue
+
+        die = CU.get_DIE_from_refaddr(die_offset)
+
         name = die_get_name(die)
         if not name:
             continue
@@ -1132,3 +1438,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
